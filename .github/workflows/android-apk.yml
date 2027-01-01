@@ -1,0 +1,120 @@
+name: Build Ada 20 Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Get source code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare game source
+        run: |
+          if [ -f package.json ] && [ -f capacitor.config.json ] && [ -f www/index.html ]; then
+            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
+          else
+            ZIP_FILE="$(find . -maxdepth 1 -type f -name '*.zip' | head -n 1)"
+            if [ -z "$ZIP_FILE" ]; then
+              echo "No project files or source ZIP found in repository root."
+              exit 1
+            fi
+            mkdir -p _ada20_source
+            unzip -q "$ZIP_FILE" -d _ada20_source
+            if [ -f _ada20_source/package.json ]; then
+              PROJECT_DIR="_ada20_source"
+            else
+              PROJECT_DIR="$(find _ada20_source -mindepth 1 -maxdepth 3 -type f -name package.json -printf '%h\n' | head -n 1)"
+            fi
+            if [ -z "$PROJECT_DIR" ] || [ ! -f "$PROJECT_DIR/capacitor.config.json" ] || [ ! -f "$PROJECT_DIR/www/index.html" ]; then
+              echo "ZIP does not contain the Ada 20 project files."
+              exit 1
+            fi
+            echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install JavaScript packages
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm install --no-audit --no-fund
+
+      - name: Create Android project
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npx cap add android
+
+      - name: Set landscape mode and internet permission
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          if not manifest.is_file():
+              raise SystemExit("AndroidManifest.xml was not generated")
+          content = manifest.read_text(encoding="utf-8")
+
+          if "android.permission.INTERNET" not in content:
+              content, count = re.subn(
+                  r"(<manifest\b[^>]*>)",
+                  r'\1\n    <uses-permission android:name="android.permission.INTERNET" />',
+                  content,
+                  count=1,
+              )
+              if count != 1:
+                  raise SystemExit("Could not add INTERNET permission")
+
+          activity = re.search(
+              r'<activity\b(?=[^>]*android:name="[^"]*MainActivity")[^>]*>',
+              content,
+              flags=re.DOTALL,
+          )
+          if not activity:
+              raise SystemExit("MainActivity was not found in AndroidManifest.xml")
+
+          tag = activity.group(0)
+          if "android:screenOrientation=" not in tag:
+              new_tag = tag[:-1] + ' android:screenOrientation="landscape">'
+              content = content[:activity.start()] + new_tag + content[activity.end():]
+
+          manifest.write_text(content, encoding="utf-8")
+          print("Landscape orientation and internet permission configured")
+          PY
+
+      - name: Sync game into Android project
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npx cap sync android
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+
+      - name: Save APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ada20-Mobile-2.25.1-APK
+          path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
